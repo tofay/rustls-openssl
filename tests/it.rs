@@ -4,9 +4,7 @@
 mod test_support;
 
 use crate::server::start_server;
-use openssl::nid::Nid;
-use openssl::pkey::{Id, PKey, Private};
-use openssl::pkey_ctx::PkeyCtx;
+use rcgen::{PublicKeyData, SignatureAlgorithm};
 use rstest::rstest;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -15,12 +13,45 @@ use rustls_openssl::{custom_provider, default_provider};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use test_support::public_key_payload;
 
 pub mod server;
 
-fn private_key_from_openssl(key: &PKey<Private>) -> PrivateKeyDer<'static> {
+/// Sets a global library context and poisons the default one, so any use of the default context
+/// fails, then enables FIPS mode under the `fips` feature. See `test_support::global_lib_ctx`.
+#[cfg(any(feature = "fips", all(feature = "ossl-context", ossl300)))]
+#[ctor::ctor(unsafe)]
+fn set_up() {
+    #[cfg(all(feature = "ossl-context", ossl300))]
+    rustls_openssl::set_global_lib_ctx(test_support::global_lib_ctx())
+        .expect("the global library context has already been set");
+
+    #[cfg(feature = "fips")]
+    rustls_openssl::fips::enable();
+}
+
+#[cfg(all(feature = "ossl-context", ossl300))]
+#[test]
+fn runs_against_the_global_lib_ctx() {
+    assert!(
+        rustls_openssl::get_global_lib_ctx().is_some(),
+        "the global library context was never set, so this suite is testing the default one"
+    );
+}
+
+#[cfg(not(feature = "fips"))]
+fn private_key_from_openssl(
+    key: &openssl::pkey::PKey<openssl::pkey::Private>,
+) -> PrivateKeyDer<'static> {
     PrivatePkcs8KeyDer::from(key.private_key_to_pkcs8().unwrap()).into()
+}
+
+/// A key pair to sign and verify with, as a PKCS#8 private key and the public key payload
+/// rustls is handed.
+fn key_pair(alg: &'static SignatureAlgorithm) -> (PrivateKeyDer<'static>, Vec<u8>) {
+    let key = rcgen::KeyPair::generate_for(alg).unwrap();
+    let spki = key.subject_public_key_info();
+    let public = test_support::public_key_payload_from_spki(&spki);
+    (PrivatePkcs8KeyDer::from(key.serialize_der()).into(), public)
 }
 
 fn suite_is_available(suite: CipherSuite) -> bool {
@@ -339,12 +370,7 @@ fn test_rsa_sign_and_verify() {
     let ours = rustls_openssl::default_provider();
     let theirs = rustls::crypto::aws_lc_rs::default_provider();
 
-    let mut ctx = PkeyCtx::new_id(Id::RSA).unwrap();
-    ctx.keygen_init().unwrap();
-    ctx.set_rsa_keygen_bits(2048).unwrap();
-    let private_key = ctx.keygen().unwrap();
-    let rustls_private_key = private_key_from_openssl(&private_key);
-    let pub_key = public_key_payload(&private_key, Id::RSA);
+    let (rustls_private_key, pub_key) = key_pair(&rcgen::PKCS_RSA_SHA256);
 
     for scheme in RSA_SIGNING_SCHEMES {
         eprintln!("Testing scheme {scheme:?}");
@@ -367,24 +393,26 @@ fn test_rsa_sign_and_verify() {
 }
 
 #[rstest]
-#[case::ecdsa_nistp256_sha256(SignatureScheme::ECDSA_NISTP256_SHA256, Nid::X9_62_PRIME256V1)]
-#[case::ecdsa_nistp384_sha384(SignatureScheme::ECDSA_NISTP384_SHA384, Nid::SECP384R1)]
-#[case::ecdsa_nistp521_sha512(SignatureScheme::ECDSA_NISTP521_SHA512, Nid::SECP521R1)]
-
-fn test_ec_sign_and_verify(#[case] scheme: SignatureScheme, #[case] curve: Nid) {
+#[case::ecdsa_nistp256_sha256(
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    &rcgen::PKCS_ECDSA_P256_SHA256
+)]
+#[case::ecdsa_nistp384_sha384(
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    &rcgen::PKCS_ECDSA_P384_SHA384
+)]
+#[case::ecdsa_nistp521_sha512(
+    SignatureScheme::ECDSA_NISTP521_SHA512,
+    &rcgen::PKCS_ECDSA_P521_SHA512
+)]
+fn test_ec_sign_and_verify(
+    #[case] scheme: SignatureScheme,
+    #[case] curve: &'static SignatureAlgorithm,
+) {
     let ours = rustls_openssl::default_provider();
     let theirs = rustls::crypto::aws_lc_rs::default_provider();
 
-    let mut ctx = PkeyCtx::new_id(Id::EC).unwrap();
-    ctx.keygen_init().unwrap();
-    ctx.set_ec_paramgen_curve_nid(curve).unwrap();
-    let private_key = ctx.keygen().unwrap();
-    let rustls_private_key = private_key_from_openssl(&private_key);
-
-    eprintln!("private_key: {rustls_private_key:?}");
-
-    // The OpenSSL-encoded subjectPublicKey is an uncompressed SEC1 point, as required here.
-    let pub_key = public_key_payload(&private_key, Id::EC);
+    let (rustls_private_key, pub_key) = key_pair(curve);
 
     eprintln!("verifying using theirs");
     sign_and_verify(
@@ -411,8 +439,7 @@ fn test_ed25119_sign_and_verify() {
     let theirs = rustls::crypto::aws_lc_rs::default_provider();
     let scheme = SignatureScheme::ED25519;
 
-    let private_key = PKey::generate_ed25519().unwrap();
-    let pub_key = private_key.raw_public_key().unwrap();
+    let (private_key, pub_key) = test_support::ed25519_key_pair();
     let rustls_private_key = private_key_from_openssl(&private_key);
     eprintln!("verifying using theirs");
     sign_and_verify(
@@ -469,16 +496,10 @@ fn sign_and_verify(
 #[cfg(feature = "fips")]
 #[test]
 fn provider_is_fips() {
-    rustls_openssl::fips::enable();
     let provider = rustls_openssl::default_provider();
     assert!(provider.fips());
 
-    // With OpenSSL actually in FIPS mode, no suite may claim FIPS for an algorithm that is
-    // not approved. ChaCha20-Poly1305 never is, at any provider version.
-    //
-    // This is the case that a unit test cannot cover: outside FIPS mode a buggy
-    // `fips::enabled()` and a correct `false` are indistinguishable, so the regression is
-    // only visible here.
+    // ChaCha20-Poly1305 is never FIPS-approved.
     //
     // `ALL_CIPHER_SUITES` rather than the runtime-filtered list on purpose -- in FIPS mode
     // the ChaCha suites are filtered out of the defaults, but `custom_provider()` lets a

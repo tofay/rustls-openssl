@@ -1,4 +1,4 @@
-//! HPKE bindings being upstreamed at https://github.com/sfackler/rust-openssl/pull/2337
+//! HPKE bindings being upstreamed at <https://github.com/sfackler/rust-openssl/pull/2337>
 #![allow(unused)]
 #![allow(non_camel_case_types)]
 use std::{

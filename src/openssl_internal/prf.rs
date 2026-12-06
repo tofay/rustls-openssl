@@ -1,5 +1,6 @@
 //! OpenSSL PRF bindings
-//! https://github.com/sfackler/rust-openssl/pull/2329
+//!
+//! Based on <https://github.com/sfackler/rust-openssl/pull/2329>.
 use core::ffi::c_void;
 use foreign_types::ForeignTypeRef;
 use openssl::{error::ErrorStack, md::MdRef, pkey_ctx::PkeyCtxRef};
@@ -72,11 +73,15 @@ unsafe fn EVP_PKEY_CTX_add1_tls1_prf_seed(
     }
 }
 
-pub(crate) fn set_tls1_prf_secret<T>(
-    ctx: &mut PkeyCtxRef<T>,
-    secret: &[u8],
-) -> Result<(), openssl::error::ErrorStack> {
-    let len = c_int::try_from(secret.len()).unwrap();
+/// The `int` length argument of the `EVP_PKEY_CTRL_TLS_*` calls.
+fn ctrl_len(bytes: &[u8]) -> Result<c_int, ErrorStack> {
+    c_int::try_from(bytes.len()).map_err(|_| ErrorStack::get())
+}
+
+// These take `&PkeyCtxRef`, not `&mut`, to match the `PkeyCtxRef<()>` callers hold, even though
+// `EVP_PKEY_CTX_ctrl` mutates the context.
+pub(crate) fn set_tls1_prf_secret<T>(ctx: &PkeyCtxRef<T>, secret: &[u8]) -> Result<(), ErrorStack> {
+    let len = ctrl_len(secret)?;
 
     unsafe {
         cvt(EVP_PKEY_CTX_set1_tls1_prf_secret(
@@ -89,11 +94,8 @@ pub(crate) fn set_tls1_prf_secret<T>(
     Ok(())
 }
 
-pub(crate) fn add_tls1_prf_seed<T>(
-    ctx: &mut PkeyCtxRef<T>,
-    seed: &[u8],
-) -> Result<(), openssl::error::ErrorStack> {
-    let len = c_int::try_from(seed.len()).unwrap();
+pub(crate) fn add_tls1_prf_seed<T>(ctx: &PkeyCtxRef<T>, seed: &[u8]) -> Result<(), ErrorStack> {
+    let len = ctrl_len(seed)?;
 
     unsafe {
         cvt(EVP_PKEY_CTX_add1_tls1_prf_seed(
@@ -106,10 +108,7 @@ pub(crate) fn add_tls1_prf_seed<T>(
     Ok(())
 }
 
-pub(crate) fn set_tls1_prf_md<T>(
-    ctx: &mut PkeyCtxRef<T>,
-    digest: &MdRef,
-) -> Result<(), ErrorStack> {
+pub(crate) fn set_tls1_prf_md<T>(ctx: &PkeyCtxRef<T>, digest: &MdRef) -> Result<(), ErrorStack> {
     unsafe {
         cvt(EVP_PKEY_CTX_set_tls1_prf_md(ctx.as_ptr(), digest.as_ptr()))?;
     }

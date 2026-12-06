@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --features vendored
+      - name: cargo test (library context)
+        run: cargo test --features vendored,ossl-context
       # https://github.com/rust-lang/cargo/issues/6669
       - name: cargo test --doc
         run: cargo test --doc --features vendored
@@ -42,6 +44,7 @@ jobs:
       # the FIPS module. See src/hash.rs's provider-routing test for why that matters.
       - run: cargo clippy --features vendored --all-targets -- -D warnings
       - run: cargo clippy --features vendored --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy --features vendored,ossl-context --all-targets -- -D warnings
       # Catches the same functions declared as raw FFI, which clippy cannot see.
       - name: No deprecated OpenSSL APIs
         run: ./ci/check-deprecated-apis.sh
@@ -76,10 +79,26 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      - name: Ensure AES test fails when FIPS module is not enabled
+      - name: Ensure the suite fails when the FIPS module is unavailable
         run: |
-          ! cargo test aes_available --features fips
+          mkdir -p /tmp/no-fips-module
+          ! OPENSSL_MODULES=/tmp/no-fips-module cargo test aes_available --features fips
       - run: OPENSSL_FORCE_FIPS_MODE=1 cargo test --features fips -- --test-threads=1
+
+  test-fips-openssl-3-libctx:
+    name: Test FIPS with an application-supplied library context
+    runs-on: ubuntu-latest
+    container:
+      image: registry.access.redhat.com/ubi9/ubi:latest
+    steps:
+      - name: Install dependencies
+        run: dnf install -y gcc openssl-devel
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: OPENSSL_FORCE_FIPS_MODE=1 cargo test --features fips,ossl-context -- --test-threads=1
 
   test-no-chacha:
     name: Test using OpenSSL without ChaCha
@@ -93,11 +112,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ci/openssl-custom
-          key: openssl-3.2.0-no-chacha-1
+          key: openssl-3.2.0-no-chacha-2
         id: openssl-cache
       - name: Build openssl
         if: steps.openssl-cache.outputs.cache-hit != 'true'
-        run: ./ci/build-openssl-custom.sh
+        run: OPENSSL_CONFIG_FLAGS="no-chacha" ./ci/build-openssl-custom.sh
       - name: cargo test
         run: |
           OPENSSL_DIR=$GITHUB_WORKSPACE/ci/openssl-custom \

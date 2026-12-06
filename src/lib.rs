@@ -10,9 +10,9 @@
 //! algorithm is actually available:
 //!
 //! - **OpenSSL 3.0+:** availability is checked at runtime, via the provider API (`EVP_CIPHER_fetch`),
-//!   against whatever providers are loaded in the OpenSSL library the binary is running against. This
-//!   is re-checked each time the provider is created, so the same compiled binary can offer different
-//!   cipher suites depending on the runtime OpenSSL configuration.
+//!   the first time each cipher is needed, against the providers loaded in the library context this
+//!   crate uses. The same compiled binary can therefore offer different cipher suites depending on the
+//!   runtime OpenSSL configuration.
 //! - **Earlier than OpenSSL 3.0:** availability is fixed at compile time, based on the OpenSSL being compiled against.
 //!
 //! If the `tls12` feature is disabled, then the TLS 1.2 cipher suites will not be available.
@@ -68,11 +68,17 @@
 //! Use [default_provider()] to create a provider using cipher suites and key exchange groups listed above.
 //! Use [custom_provider()] to specify custom cipher suites and key exchange groups.
 //!
+//! ### Library context
+//!
+//! On OpenSSL 3.0 and later, [set_global_lib_ctx()] sets the library context that every operation
+//! in this crate runs in. Call it before anything else in this crate, then [fips::enable()] if
+//! required.
+//!
 //! # Features
 //! - `tls12`: Enables TLS 1.2 cipher suites. Enabled by default.
 //! - `prefer-post-quantum`: Enables X25519MLKEM768 as the first key exchange group. Enabled by default.
 //! - `vendored`: Enables vendored OpenSSL. Disabled by default.
-//! - `fips`: No longer used. See [fips] for FIPS support.
+//! - `fips`, `ossl-context`: Test only. See [fips] for FIPS support.
 //!
 //! # OpenSSL API Usage
 //!
@@ -80,16 +86,24 @@
 //! Legacy cryptographic interfaces (e.g., direct `HMAC_*` or `RSA_*` functions) are used only when
 //! targeting OpenSSL 1.1.1.
 #![warn(missing_docs)]
+
+// Lets `src/test_support.rs` name this crate as `rustls_openssl`, as it does in `tests/it.rs`.
+extern crate self as rustls_openssl;
+
+#[cfg(not(ossl300))]
 use openssl::rand::rand_priv_bytes;
 use rustls::SupportedCipherSuite;
 use rustls::crypto::{CryptoProvider, GetRandomFailed, SupportedKxGroup};
 
 mod aead;
 mod cipher;
+pub mod fips;
 mod hash;
 mod hkdf;
 mod hmac;
 pub mod kx_group;
+#[cfg(ossl300)]
+mod lib_ctx;
 mod openssl_internal;
 #[cfg(feature = "tls12")]
 mod prf;
@@ -102,6 +116,14 @@ mod test_support;
 mod tls12;
 mod tls13;
 mod verify;
+
+#[cfg(ossl300)]
+#[doc(hidden)]
+pub use lib_ctx::get_global_lib_ctx;
+#[cfg(ossl300)]
+pub(crate) use lib_ctx::primed_lib_ctx;
+#[cfg(ossl300)]
+pub use lib_ctx::{LibCtx, LibCtxError, LibCtxRef, set_global_lib_ctx};
 
 pub mod cipher_suite {
     //! Supported cipher suites.
@@ -268,80 +290,19 @@ pub static ALL_CIPHER_SUITES: &[SupportedCipherSuite] = &[
 pub struct SecureRandom;
 
 impl rustls::crypto::SecureRandom for SecureRandom {
+    #[cfg(ossl300)]
+    fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+        crate::openssl_internal::rand::priv_bytes(get_global_lib_ctx(), buf)
+            .map_err(|_| GetRandomFailed)
+    }
+
+    #[cfg(not(ossl300))]
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
         rand_priv_bytes(buf).map_err(|_| GetRandomFailed)
     }
 
     fn fips(&self) -> bool {
         fips::enabled()
-    }
-}
-
-pub mod fips {
-    //! # FIPS support
-    //!
-    //! To use rustls with OpenSSL in FIPS mode, perform the following actions.
-    //!
-    //! ## 1. Specify `require_ems` when constructing [rustls::ClientConfig] or [rustls::ServerConfig]
-    //!
-    //! See [rustls documentation](https://docs.rs/rustls/latest/rustls/client/struct.ClientConfig.html#structfield.require_ems) for rationale.
-    //!
-    //! ## 2. Enable FIPS mode for OpenSSL
-    //!
-    //! See [enable()].
-    //!
-    //! ## 3. Validate the FIPS status of your ClientConfig or ServerConfig at runtime
-    //! See [rustls documenation on FIPS](https://docs.rs/rustls/latest/rustls/manual/_06_fips/index.html#3-validate-the-fips-status-of-your-clientconfigserverconfig-at-run-time).
-
-    /// Returns `true` if OpenSSL is running in FIPS mode.
-    #[cfg(fips_module)]
-    pub(crate) fn enabled() -> bool {
-        openssl::fips::enabled()
-    }
-    #[cfg(not(fips_module))]
-    pub(crate) fn enabled() -> bool {
-        unsafe { openssl_sys::EVP_default_properties_is_fips_enabled(std::ptr::null_mut()) == 1 }
-    }
-
-    /// Enable FIPS mode for OpenSSL.
-    ///
-    /// This should be called on application startup before the provider is used.
-    ///
-    /// On OpenSSL 1.1.1 this calls [FIPS_mode_set](https://wiki.openssl.org/index.php/FIPS_mode_set()).
-    /// On OpenSSL 3 this loads a FIPS provider, which must be available.
-    ///
-    /// Panics if FIPS cannot be enabled
-    #[cfg(fips_module)]
-    pub fn enable() {
-        openssl::fips::enable(true).expect("Failed to enable FIPS mode.");
-    }
-
-    /// Enable FIPS mode for OpenSSL.
-    ///
-    /// This function is a convenience helper to programmatically enforce FIPS mode
-    /// on OpenSSL 3.x. Calling this is optional if OpenSSL is already configured
-    /// for FIPS externally (e.g., via `openssl.cnf`, system environment variables,
-    /// or system-wide cryptographic policies).
-    ///
-    /// On OpenSSL 3.x, this loads the `fips`, and `base` providers, and sets default
-    /// properties to strictly require `fips=yes`.
-    /// On OpenSSL 1.1.1 this calls [FIPS_mode_set](https://wiki.openssl.org/index.php/FIPS_mode_set()).
-    ///
-    /// Panics if FIPS cannot be enabled
-    #[cfg(not(fips_module))]
-    pub fn enable() {
-        // Use OnceCell to ensure that the provider is only loaded once
-        use once_cell::sync::OnceCell;
-
-        use crate::openssl_internal;
-        static LOADED: OnceCell<bool> = OnceCell::new();
-        LOADED.get_or_init(|| {
-            openssl::provider::Provider::load(None, "fips").expect("Failed to load FIPS provider.");
-            openssl::provider::Provider::load(None, "base").expect("Failed to load Base provider.");
-            openssl_internal::set_default_properties("fips=yes")
-                .expect("Failed to set 'fips=yes'.");
-            true
-        });
     }
 }
 
@@ -418,14 +379,60 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fips")]
+    #[cfg(all(feature = "ossl-context", ossl300))]
+    #[test]
+    fn secure_random_fills_from_the_global_lib_ctx() {
+        use rustls::crypto::SecureRandom as _;
+
+        assert!(
+            crate::get_global_lib_ctx().is_some(),
+            "the `ossl-context` feature is on but no global context was set, so this test \
+             proved nothing"
+        );
+
+        // The default context is poisoned, so this fails if the random source ignores the global one.
+        let mut from_default = [0u8; 32];
+        assert!(
+            openssl::rand::rand_priv_bytes(&mut from_default).is_err(),
+            "the default library context is not canaried, so this test cannot tell the two \
+             apart"
+        );
+
+        let mut buf = [0u8; 32];
+        crate::SecureRandom
+            .fill(&mut buf)
+            .expect("failed to get random bytes from the global library context");
+        assert!(buf.iter().any(|byte| *byte != 0), "all-zero random bytes");
+    }
+
+    #[cfg(all(feature = "ossl-context", ossl300))]
+    #[test]
+    fn the_global_lib_ctx_canary_is_in_place() {
+        assert!(
+            crate::get_global_lib_ctx().is_some(),
+            "the `ossl-context` feature is on but no global library context was set"
+        );
+        assert!(
+            openssl::cipher::Cipher::fetch(None, "AES-128-GCM", None).is_err(),
+            "the default library context can still fetch a cipher, so it is not canaried and \
+             the context-sensitive tests here prove nothing"
+        );
+    }
+
+    // Allows running tests with FIPS enabled, and against a custom library context.
+    #[cfg(any(feature = "fips", feature = "ossl-context"))]
     use ctor::ctor;
 
-    // Allows running tests with FIPS enabled.
-    #[cfg(feature = "fips")]
+    /// Sets a global library context and poisons the default one, and enables FIPS mode if asked
+    /// for. `tests/it.rs` has the same constructor.
+    #[cfg(any(feature = "fips", feature = "ossl-context"))]
     #[ctor(unsafe)]
-    fn global_fips_setup() {
-        use crate::fips;
-        fips::enable();
+    fn global_lib_ctx_setup() {
+        #[cfg(all(feature = "ossl-context", ossl300))]
+        crate::set_global_lib_ctx(crate::test_support::global_lib_ctx())
+            .expect("the global library context has already been set");
+
+        #[cfg(feature = "fips")]
+        crate::fips::enable();
     }
 }
