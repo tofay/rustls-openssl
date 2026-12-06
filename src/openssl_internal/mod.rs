@@ -39,6 +39,8 @@ pub(crate) fn cvt_p<T>(r: *mut T) -> Result<*mut T, ErrorStack> {
 pub(crate) const MAX_MD_SIZE: usize = openssl_sys::EVP_MAX_MD_SIZE as usize;
 
 #[cfg(ossl300)]
+pub(crate) mod kdf;
+#[cfg(ossl300)]
 pub(crate) mod kem;
 #[cfg(ossl300)]
 pub(crate) mod key;
@@ -52,6 +54,8 @@ pub(crate) mod properties;
 #[cfg(ossl300)]
 pub(crate) mod rand;
 
+#[cfg(ossl300)]
+pub use kdf::Kdf;
 #[cfg(ossl300)]
 pub use mac::Mac;
 
