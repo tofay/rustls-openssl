@@ -1,11 +1,6 @@
 use crate::hash::Algorithm as HashAlgorithm;
 use crate::hmac::Hmac;
-#[cfg(ossl300)]
-use crate::openssl_internal::PkeyCtxExt as _;
 use openssl::error::ErrorStack;
-#[cfg(not(ossl300))]
-use openssl::pkey::Id;
-use openssl::pkey_ctx::{HkdfMode, PkeyCtx, PkeyCtxRef};
 use rustls::crypto::hash::Hash as _;
 use rustls::crypto::hmac::{Hmac as _, Tag};
 use rustls::crypto::tls13::{
@@ -13,18 +8,110 @@ use rustls::crypto::tls13::{
 };
 use zeroize::Zeroize;
 
-use crate::openssl_internal::MAX_MD_SIZE;
-
-/// A context to derive the HKDF in.
 #[cfg(ossl300)]
-fn new_ctx() -> Result<PkeyCtx<()>, ErrorStack> {
-    PkeyCtx::<()>::new_from_name(crate::get_global_lib_ctx(), b"HKDF\0")
+use crate::openssl_internal::Kdf;
+use crate::openssl_internal::MAX_MD_SIZE;
+#[cfg(not(ossl300))]
+use openssl::pkey::Id;
+#[cfg(not(ossl300))]
+use openssl::pkey_ctx::{HkdfMode, PkeyCtx, PkeyCtxRef};
+#[cfg(ossl300)]
+use std::ffi::CStr;
+#[cfg(ossl300)]
+use std::sync::OnceLock;
+
+/// The HKDF implementation, fetched once. A failed fetch is not cached.
+#[cfg(ossl300)]
+fn hkdf() -> Result<&'static Kdf, ErrorStack> {
+    static HKDF: OnceLock<Kdf> = OnceLock::new();
+    if let Some(kdf) = HKDF.get() {
+        return Ok(kdf);
+    }
+    let kdf = Kdf::fetch(crate::primed_lib_ctx(), c"HKDF")?;
+    Ok(HKDF.get_or_init(|| kdf))
 }
 
-/// As above, for OpenSSL before 3.0.
+#[cfg(ossl300)]
+fn digest(hash: HashAlgorithm) -> &'static CStr {
+    match hash {
+        HashAlgorithm::SHA256 => c"SHA256",
+        HashAlgorithm::SHA384 => c"SHA384",
+        HashAlgorithm::SHA512 => c"SHA512",
+    }
+}
+
+#[cfg(ossl300)]
+fn extract(
+    hash: HashAlgorithm,
+    secret: &[u8],
+    salt: &[u8],
+    out: &mut [u8],
+) -> Result<(), ErrorStack> {
+    hkdf()?.hkdf_extract(digest(hash), secret, salt, out)
+}
+
 #[cfg(not(ossl300))]
-fn new_ctx() -> Result<PkeyCtx<()>, ErrorStack> {
-    PkeyCtx::new_id(Id::HKDF)
+fn extract(
+    hash: HashAlgorithm,
+    secret: &[u8],
+    salt: &[u8],
+    out: &mut [u8],
+) -> Result<(), ErrorStack> {
+    let mut ctx = PkeyCtx::new_id(Id::HKDF)?;
+    ctx.derive_init()?;
+    ctx.set_hkdf_mode(HkdfMode::EXTRACT_ONLY)?;
+    ctx.set_hkdf_md(hash.mdref()?)?;
+    ctx.set_hkdf_key(secret)?;
+    ctx.set_hkdf_salt(salt)?;
+    ctx.derive(Some(out))?;
+    Ok(())
+}
+
+#[cfg(ossl300)]
+fn expand(
+    hash: HashAlgorithm,
+    prk: &[u8],
+    info: &[&[u8]],
+    out: &mut [u8],
+) -> Result<(), ErrorStack> {
+    hkdf()?.hkdf_expand(digest(hash), prk, &info.concat(), out)
+}
+
+#[cfg(not(ossl300))]
+fn expand(
+    hash: HashAlgorithm,
+    prk: &[u8],
+    info: &[&[u8]],
+    out: &mut [u8],
+) -> Result<(), ErrorStack> {
+    let mut ctx = PkeyCtx::new_id(Id::HKDF)?;
+    ctx.derive_init()?;
+    ctx.set_hkdf_mode(HkdfMode::EXPAND_ONLY)?;
+    ctx.set_hkdf_md(hash.mdref()?)?;
+    ctx.set_hkdf_key(prk)?;
+    add_hkdf_info(&mut ctx, info)?;
+    ctx.derive(Some(out))?;
+    Ok(())
+}
+
+#[cfg(not(ossl300))]
+fn add_hkdf_info<T>(ctx: &mut PkeyCtxRef<T>, info: &[&[u8]]) -> Result<(), ErrorStack> {
+    #[cfg(bugged_add_hkdf_info)]
+    let bugged_version = true;
+
+    #[cfg(not(bugged_add_hkdf_info))]
+    let bugged_version = false;
+
+    if bugged_version || crate::fips::enabled() {
+        // Concatenate the info strings to work around
+        // https://github.com/openssl/openssl/issues/23448
+        ctx.add_hkdf_info(&info.concat())
+    } else {
+        for info in info {
+            ctx.add_hkdf_info(info)?;
+        }
+        Ok(())
+    }
 }
 
 /// HKDF implementation using HMAC with the specified Hash Algorithm
@@ -49,22 +136,10 @@ impl RustlsHkdf for Hkdf {
         secret: &[u8],
     ) -> Box<dyn RustlsHkdfExpander> {
         let hash_size = self.0.output_len();
+        let zero_salt = [0u8; MAX_MD_SIZE];
+        let salt = salt.unwrap_or(&zero_salt[..hash_size]);
         let mut private_key = [0u8; MAX_MD_SIZE];
-        new_ctx()
-            .and_then(|mut ctx| {
-                ctx.derive_init()?;
-                ctx.set_hkdf_mode(HkdfMode::EXTRACT_ONLY)?;
-                ctx.set_hkdf_md(self.0.mdref()?)?;
-                ctx.set_hkdf_key(secret)?;
-                if let Some(salt) = salt {
-                    ctx.set_hkdf_salt(salt)?;
-                } else {
-                    ctx.set_hkdf_salt([0u8; MAX_MD_SIZE][..hash_size].as_ref())?;
-                }
-                ctx.derive(Some(&mut private_key[..hash_size]))?;
-                Ok(())
-            })
-            .expect("HKDF-Extract failed");
+        extract(self.0, secret, salt, &mut private_key[..hash_size]).expect("HKDF-Extract failed");
 
         Box::new(HkdfExpander {
             private_key,
@@ -95,17 +170,8 @@ impl RustlsHkdf for Hkdf {
 
 impl RustlsHkdfExpander for HkdfExpander {
     fn expand_slice(&self, info: &[&[u8]], output: &mut [u8]) -> Result<(), OutputLengthError> {
-        new_ctx()
-            .and_then(|mut ctx| {
-                ctx.derive_init()?;
-                ctx.set_hkdf_mode(HkdfMode::EXPAND_ONLY)?;
-                ctx.set_hkdf_md(self.hash.mdref()?)?;
-                ctx.set_hkdf_key(&self.private_key[..self.size])?;
-                add_hkdf_info(&mut ctx, info)?;
-                ctx.derive(Some(output))?;
-                Ok(())
-            })
-            .map_err(|_| OutputLengthError)
+        expand(self.hash, &self.private_key[..self.size], info, output)
+            .map_err(|_: ErrorStack| OutputLengthError)
     }
 
     fn expand_block(&self, info: &[&[u8]]) -> OkmBlock {
@@ -119,29 +185,6 @@ impl RustlsHkdfExpander for HkdfExpander {
 
     fn hash_len(&self) -> usize {
         self.hash.output_len()
-    }
-}
-
-fn add_hkdf_info<T>(ctx: &mut PkeyCtxRef<T>, info: &[&[u8]]) -> Result<(), ErrorStack> {
-    #[cfg(bugged_add_hkdf_info)]
-    let bugged_version = true;
-
-    #[cfg(not(bugged_add_hkdf_info))]
-    let bugged_version = false;
-
-    if bugged_version || crate::fips::enabled() {
-        // Concatenate the info strings to work around
-        // https://github.com/openssl/openssl/issues/23448
-        let infos = info.iter().fold(Vec::new(), |mut acc, i| {
-            acc.extend_from_slice(i);
-            acc
-        });
-        ctx.add_hkdf_info(&infos)
-    } else {
-        for info in info {
-            ctx.add_hkdf_info(info)?;
-        }
-        Ok(())
     }
 }
 
@@ -189,5 +232,33 @@ mod test {
         let suite = crate::cipher_suite::TLS13_AES_256_GCM_SHA384;
         let hkdf = suite.tls13().unwrap().hkdf_provider;
         test_hkdf(hkdf, TestName::HkdfSha384);
+    }
+
+    #[test]
+    fn info_parts_are_concatenated() {
+        let hkdf = crate::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap()
+            .hkdf_provider;
+        let expander = hkdf.extract_from_secret(Some(b"salt"), b"secret");
+        let mut split = [0u8; 42];
+        let mut joined = [0u8; 42];
+        expander
+            .expand_slice(&[b"ab", b"", b"cd"], &mut split)
+            .unwrap();
+        expander.expand_slice(&[b"abcd"], &mut joined).unwrap();
+        assert_eq!(split, joined);
+    }
+
+    #[test]
+    fn output_longer_than_255_blocks_is_refused() {
+        let hkdf = crate::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap()
+            .hkdf_provider;
+        let expander = hkdf.extract_from_secret(None, b"secret");
+        let mut out = vec![0u8; 255 * 32 + 1];
+        assert!(expander.expand_slice(&[b"info"], &mut out).is_err());
+        assert!(expander.expand_slice(&[b"info"], &mut out[1..]).is_ok());
     }
 }

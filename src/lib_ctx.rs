@@ -2,7 +2,7 @@
 //!
 //! Set the context, then enable FIPS if required, before calling anything else in this crate:
 //!
-//! - Digests, ciphers, the HMAC and Ed25519 availability are fetched once and cached for the
+//! - Digests, ciphers, HMAC, HKDF and Ed25519 availability are fetched once and cached for the
 //!   life of the process, so [`set_global_lib_ctx`] fails once any of them has been fetched.
 //! - [`crate::fips::enable`] loads the FIPS provider into the current context, so
 //!   [`set_global_lib_ctx`] fails after it.
