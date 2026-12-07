@@ -65,6 +65,7 @@ pub fn ed25519_key_pair() -> (PKey<Private>, Vec<u8>) {
 
 /// As above, for OpenSSL before 3.0, which has no library context to import into.
 #[cfg(not(ossl300))]
+#[allow(clippy::disallowed_methods)]
 pub fn ed25519_key_pair() -> (PKey<Private>, Vec<u8>) {
     let key = PKey::generate_ed25519().expect("failed to generate an Ed25519 key");
     let public = key

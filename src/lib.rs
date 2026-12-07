@@ -86,6 +86,7 @@
 //! Legacy cryptographic interfaces (e.g., direct `HMAC_*` or `RSA_*` functions) are used only when
 //! targeting OpenSSL 1.1.1.
 #![warn(missing_docs)]
+#![cfg_attr(not(ossl300), allow(clippy::disallowed_methods))]
 
 // Lets `src/test_support.rs` name this crate as `rustls_openssl`, as it does in `tests/it.rs`.
 extern crate self as rustls_openssl;
@@ -392,8 +393,10 @@ mod tests {
 
         // The default context is poisoned, so this fails if the random source ignores the global one.
         let mut from_default = [0u8; 32];
+        #[allow(clippy::disallowed_methods)]
+        let from_default_result = openssl::rand::rand_priv_bytes(&mut from_default);
         assert!(
-            openssl::rand::rand_priv_bytes(&mut from_default).is_err(),
+            from_default_result.is_err(),
             "the default library context is not canaried, so this test cannot tell the two \
              apart"
         );
