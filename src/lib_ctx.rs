@@ -189,6 +189,7 @@ mod tests {
         derive.derive_init().unwrap();
         assert_eq!(provider_of(derive.as_ptr()), global_provider);
 
+        #[allow(clippy::disallowed_methods)]
         let mut unbound = PkeyCtx::new(&x25519).unwrap();
         unbound.derive_init().unwrap();
         assert_ne!(
