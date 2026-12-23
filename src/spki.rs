@@ -1,10 +1,4 @@
-//! Building `SubjectPublicKeyInfo` structures, so public keys can be imported with
-//! `d2i_PUBKEY`.
-//!
-//! Every public key this crate imports goes through here. `d2i_PUBKEY` runs through
-//! OpenSSL's decoder framework and yields a provider-backed key, unlike `d2i_RSAPublicKey`
-//! and the `EC_KEY_*` setters it replaces: those are implemented in libcrypto, are
-//! deprecated as of OpenSSL 3.0, and do not get the provider's import-time key validation.
+//! Building `SubjectPublicKeyInfo` structures, so public keys can be imported from DER.
 
 use rustls::pki_types::AlgorithmIdentifier;
 
