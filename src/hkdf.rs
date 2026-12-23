@@ -108,26 +108,10 @@ impl RustlsHkdfExpander for HkdfExpander {
 }
 
 fn add_hkdf_info<T>(ctx: &mut PkeyCtxRef<T>, info: &[&[u8]]) -> Result<(), ErrorStack> {
-    #[cfg(bugged_add_hkdf_info)]
-    let bugged_version = true;
-
-    #[cfg(not(bugged_add_hkdf_info))]
-    let bugged_version = false;
-
-    if bugged_version || crate::fips::enabled() {
-        // Concatenate the info strings to work around
-        // https://github.com/openssl/openssl/issues/23448
-        let infos = info.iter().fold(Vec::new(), |mut acc, i| {
-            acc.extend_from_slice(i);
-            acc
-        });
-        ctx.add_hkdf_info(&infos)
-    } else {
-        for info in info {
-            ctx.add_hkdf_info(info)?;
-        }
-        Ok(())
-    }
+    // Pass the info as one buffer: OpenSSL 3.0 to 3.3 don't append repeated
+    // `add_hkdf_info` calls correctly (https://github.com/openssl/openssl/issues/23448),
+    // and the OpenSSL loaded at runtime may be older than the one built against.
+    ctx.add_hkdf_info(&info.concat())
 }
 
 impl Drop for HkdfExpander {

@@ -209,7 +209,9 @@ fn test_client_and_server(
 #[cfg(ossl350)]
 #[test]
 fn test_classical_completion() {
-    if rustls_openssl::kx_group::X25519.start().is_err() {
+    if rustls_openssl::kx_group::X25519.start().is_err()
+        || rustls_openssl::kx_group::X25519MLKEM768.start().is_err()
+    {
         return;
     }
 
