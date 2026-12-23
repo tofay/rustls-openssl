@@ -46,6 +46,12 @@ pub fn start_server(
         acceptor.read_tls(&mut stream).unwrap();
         if let Some(accepted) = acceptor.accept().unwrap() {
             let mut conn = accepted.into_connection(server_config.clone()).unwrap();
+            // A close_notify queued before the handshake completes is sent unencrypted, which
+            // the client rejects if the server has sent a HelloRetryRequest.
+            while conn.is_handshaking() {
+                conn.complete_io(&mut stream).unwrap();
+            }
+
             let msg = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Connection: Closed\r\n",
@@ -57,8 +63,11 @@ pub fn start_server(
 
             conn.writer().write_all(msg).unwrap();
             conn.send_close_notify();
-            conn.write_tls(&mut stream).unwrap();
             conn.complete_io(&mut stream).unwrap();
+
+            // Read until the client hangs up, so closing the socket with unread data doesn't
+            // reset the connection.
+            std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
         }
     });
     (port, ca_cert_der, handle)

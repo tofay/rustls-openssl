@@ -72,14 +72,11 @@ fn test_with_provider(
     )
     .unwrap();
 
-    let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).unwrap();
+    assert!(String::from_utf8_lossy(&response).contains("Hello World!"));
 
-    let mut exit_buffer: [u8; 1] = [0]; // Size 1 because "q" is a single byte command
-    exit_buffer[0] = b'q'; // Assign the ASCII value of "q" to the buffer
-
-    // Write the "q" command to the TLS connection stream
-    tls.write_all(&exit_buffer).unwrap();
-    ciphersuite.suite()
+    tls.conn.negotiated_cipher_suite().unwrap().suite()
 }
 
 #[rstest]
@@ -212,7 +209,9 @@ fn test_client_and_server(
 #[cfg(ossl350)]
 #[test]
 fn test_classical_completion() {
-    if rustls_openssl::kx_group::X25519.start().is_err() {
+    if rustls_openssl::kx_group::X25519.start().is_err()
+        || rustls_openssl::kx_group::X25519MLKEM768.start().is_err()
+    {
         return;
     }
 
